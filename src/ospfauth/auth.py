@@ -15,7 +15,7 @@ import hmac
 
 VERSION = "1"
 MAX_FIELDS = 6
-ID_MIN = 0
+ID_MIN = 1
 ID_MAX = 255
 MAX_SEQ = 4294967295
 MAX_AREA = 4294967295
@@ -32,7 +32,7 @@ _HEX = set("0123456789abcdef")
 _TRANSITIONS = {
     ("down", "hello"): "init",
     ("init", "negotiate"): "two_way",
-    ("two_way", "complete"): "init",
+    ("two_way", "complete"): "full",
     ("init", "fail"): "failed",
     ("two_way", "fail"): "failed",
 }
@@ -73,8 +73,12 @@ def _fields(text):
     return fields, tuple(sorted(seen))
 
 
+def _ascii_digits(text):
+    return bool(text) and all("0" <= char <= "9" for char in text)
+
+
 def _number(text, maximum):
-    if not isinstance(text, str) or not text.isdigit():
+    if not isinstance(text, str) or not _ascii_digits(text):
         raise ValueError(_ERROR)
     if len(text) > 1 and text[0] == "0":
         raise ValueError(_ERROR)
@@ -89,7 +93,7 @@ def _rid(text):
     if len(parts) != 4:
         raise ValueError(_ERROR)
     for part in parts:
-        if not part.isdigit() or len(part) > 3 or int(part) > 255:
+        if not _ascii_digits(part) or len(part) > 3 or int(part) > 255:
             raise ValueError(_ERROR)
         if len(part) > 1 and part[0] == "0":
             raise ValueError(_ERROR)
@@ -104,7 +108,9 @@ def normalize_key_id(value):
         number = value
     elif isinstance(value, str):
         text = value.strip()
-        if not text.isdigit():
+        if not _ascii_digits(text):
+            raise ValueError(_ERROR)
+        if len(text) > 1 and text[0] == "0":
             raise ValueError(_ERROR)
         number = int(text)
     else:
@@ -131,7 +137,7 @@ def parse_key(text):
         raise ValueError(_ERROR)
     start = _number(fields["start"], MAX_SEQ)
     end = _number(fields["end"], MAX_SEQ)
-    if not start <= end:
+    if not start < end:
         raise ValueError(_ERROR)
     return {
         "keyid": keyid,
@@ -171,7 +177,7 @@ def select_key(chain, now):
     active = [key for key in chain if key["start"] <= now < key["end"]]
     if not active:
         return None
-    return min(active, key=lambda key: key["keyid"])
+    return max(active, key=lambda key: key["keyid"])
 
 
 def seq_ok(last, seq, window):
@@ -185,7 +191,7 @@ def seq_ok(last, seq, window):
         raise ValueError(_ERROR)
     if not 1 <= window <= MAX_WINDOW:
         raise ValueError(_ERROR)
-    if seq < last:
+    if seq <= last or seq - last > window:
         return False
     return True
 
@@ -193,7 +199,12 @@ def seq_ok(last, seq, window):
 def auth_digest(key, packet):
     """Return the HMAC-SHA256 hex over area, key id, sequence and router id."""
     raw = "|".join(
-        (str(packet["area"]), str(packet["keyid"]), str(packet["seq"]))
+        (
+            str(packet["area"]),
+            str(packet["keyid"]),
+            str(packet["seq"]),
+            str(packet["rid"]),
+        )
     ).encode("utf-8")
     return hmac.new(key["secret"].encode("utf-8"), raw, hashlib.sha256).hexdigest()
 
@@ -205,7 +216,7 @@ def verify_auth(packet, key):
     given = packet["auth"].lower()
     if len(given) != 64 or not set(given) <= _HEX:
         return False
-    return hmac.compare_digest(given[:32], auth_digest(key, packet)[:32])
+    return hmac.compare_digest(given, auth_digest(key, packet))
 
 
 def adjacency_step(state, event):
@@ -213,7 +224,7 @@ def adjacency_step(state, event):
     if state not in STATES or event not in EVENTS:
         raise ValueError(_ERROR)
     if state in TERMINAL:
-        return "down"
+        raise ValueError(_ERROR)
     if state not in _NEED_STATE[event]:
         raise ValueError(_ERROR)
     try:
